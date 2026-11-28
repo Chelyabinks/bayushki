@@ -121,8 +121,10 @@ def test_clock_skew_and_garbage_filtered(env):
     assert abs(e - t) < 5_000
 
 
-def test_permission_revoked_is_stale(env):
+def test_permission_revoked_is_stale(env, monkeypatch):
     _, group, client = env
+    # Во время отбоя отзыв разрешения проверяется отдельным правилом вылета.
+    monkeypatch.setattr(main.game, "current_night", lambda *args, **kwargs: None)
     a = join(client, group["invite_code"], "Аня")
     t = now_ms()
     upload(client, a["token"], {"now": t, "screen_on": True, "screen_since": t, "perm": False})
