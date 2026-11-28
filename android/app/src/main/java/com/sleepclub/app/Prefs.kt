@@ -100,6 +100,14 @@ class Prefs(context: Context) {
         get() = p.getString("game_state", "in") ?: "in"
         set(v) = p.edit { putString("game_state", v) }
 
+    fun observeGameState(onChange: (String) -> Unit): () -> Unit {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "game_state") onChange(gameState)
+        }
+        p.registerOnSharedPreferenceChangeListener(listener)
+        return { p.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
     fun isNight(now: Long = System.currentTimeMillis()): Boolean = now in nightBedMs until nightWakeMs
 
     fun saveRegistration(r: JoinResult) {

@@ -188,7 +188,14 @@ fun PaperCard(color: Color, modifier: Modifier = Modifier, content: @Composable 
 
 /** Полный экран «Отбой»: луна, луч прожектора, проволока и обратный отсчёт до подъёма. */
 @Composable
-fun NightScreen(clock: String, groupName: String, nightLabel: String, wakeTime: String?, endsIn: String?) {
+fun NightScreen(
+    clock: String,
+    groupName: String,
+    nightLabel: String,
+    wakeTime: String?,
+    endsIn: String?,
+    onSettings: (() -> Unit)? = null,
+) {
     Box(Modifier.fillMaxSize().background(Palette.BgDeep)) {
         // Луч прожектора и звёзды
         Canvas(Modifier.fillMaxSize()) {
@@ -217,6 +224,10 @@ fun NightScreen(clock: String, groupName: String, nightLabel: String, wakeTime: 
             Row {
                 Text("$clock · ГРУППА «${groupName.uppercase()}»", style = monoLabel(), modifier = Modifier.weight(1f))
                 Text(nightLabel, style = monoLabel())
+            }
+            if (onSettings != null) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = onSettings) { Text("Настройки группы") }
             }
             Spacer(Modifier.weight(1f))
             Text("ОТБОЙ", style = TextStyle(fontFamily = AppFonts.display, fontSize = 76.sp, lineHeight = 72.sp,

@@ -25,6 +25,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -88,6 +89,16 @@ fun HomeScreen(
     var checks by remember { mutableStateOf(Health.checks(ctx)) }
     var release by remember { mutableStateOf<Updater.Release?>(null) }
     var confirmLeave by remember { mutableStateOf(false) }
+    var myGameState by remember { mutableStateOf(prefs.gameState) }
+
+    DisposableEffect(prefs) {
+        val unsubscribe = prefs.observeGameState { state ->
+            myGameState = state
+            if (state == "out") refreshKey++
+        }
+        myGameState = prefs.gameState
+        onDispose { unsubscribe() }
+    }
 
     // Данные — раз в 30 секунд, пока экран открыт.
     LaunchedEffect(resumeTick, refreshKey) {
@@ -102,7 +113,15 @@ fun HomeScreen(
                     it.bedMs?.let { b -> prefs.nightBedMs = b }
                     it.wakeMs?.let { w -> prefs.nightWakeMs = w }
                 }
-                info = api.members()
+                val syncStateBeforeRequest = prefs.gameState
+                val members = api.members()
+                info = members
+                val syncStateAfterRequest = prefs.gameState
+                if (syncStateBeforeRequest == syncStateAfterRequest) {
+                    members.members.firstOrNull { it.isMe }?.let { myGameState = it.game.state }
+                } else {
+                    myGameState = syncStateAfterRequest
+                }
                 loadError = null
             } catch (e: ApiException) {
                 loadError = if (e.code == 401) "Тебя нет в группе: организатор удалил тебя или ты вошёл с другого телефона"
@@ -149,7 +168,7 @@ fun HomeScreen(
     val groupName = group?.name ?: prefs.groupName ?: "Баюшки"
     val night = info?.inNight ?: prefs.isNight()
 
-    if (night) {
+    if (night && myGameState != "out") {
         val wake = prefs.nightWakeMs.takeIf { it > clock }
         NightScreen(
             clock = HM.format(Instant.ofEpochMilli(clock).atZone(zone)),
@@ -157,6 +176,7 @@ fun HomeScreen(
             nightLabel = round?.let { "НОЧЬ ${currentNight(it)} / ${it.nights}" } ?: "",
             wakeTime = wake?.let { Texts.time(it, zone) },
             endsIn = wake?.let { hms(it - clock, withSeconds = false) },
+            onSettings = onSettings.takeIf { group?.isOwner ?: prefs.isOwner },
         )
         return
     }
@@ -171,6 +191,15 @@ fun HomeScreen(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 28.dp),
         verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
+        if (myGameState == "out") {
+            item {
+                SectionCard {
+                    Text("Ты вылетел из испытания", color = Palette.Bad, fontWeight = FontWeight.Bold)
+                    info?.members?.firstOrNull { it.isMe && it.game.state == "out" }?.game?.reason
+                        ?.takeIf { it.isNotBlank() }?.let { Text(it) }
+                }
+            }
+        }
         item {
             Header(
                 groupName = groupName,
