@@ -195,6 +195,7 @@ fun NightScreen(
     wakeTime: String?,
     endsIn: String?,
     onSettings: (() -> Unit)? = null,
+    strikeNotice: String? = null,
 ) {
     Box(Modifier.fillMaxSize().background(Palette.BgDeep)) {
         // Луч прожектора и звёзды
@@ -233,6 +234,10 @@ fun NightScreen(
             Text("ОТБОЙ", style = TextStyle(fontFamily = AppFonts.display, fontSize = 76.sp, lineHeight = 72.sp,
                 letterSpacing = (-1).sp, color = Palette.Text))
             Spacer(Modifier.height(18.dp))
+            if (strikeNotice != null) {
+                Text(strikeNotice, color = Palette.Amber)
+                Spacer(Modifier.height(8.dp))
+            }
             Text(
                 "Кто держится, а кто вылетел, узнаешь ${wakeTime?.let { "в $it" } ?: "утром"}. " +
                     "А сейчас положи телефон экраном вниз и укройся потеплее.",

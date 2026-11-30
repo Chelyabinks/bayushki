@@ -29,7 +29,20 @@ object SyncManager {
         r.optJSONObject("game")?.let { g ->
             val state = g.optString("state", "in")
             if (state == "out" && prefs.gameState != "out") Notifications.showEliminated(ctx, g.optStringOrNull("reason"))
+            if (r.has("strikes") && prefs.rememberStrikes(r.optInt("round", 1), r.optInt("strikes")) && state != "out") {
+                Notifications.showCaught(ctx)
+            }
             prefs.gameState = state
+        }
+        r.optLongOrNull("personal_clean_night")?.let { wake ->
+            if (!prefs.isNight() && prefs.rememberCleanNight(wake, personal = true)) {
+                Notifications.showPersonalCleanNight(ctx, prefs.memberId, wake)
+            }
+        }
+        r.optLongOrNull("clean_night")?.let { wake ->
+            if (!prefs.isNight() && prefs.rememberCleanNight(wake)) {
+                Notifications.showCleanNight(ctx, prefs.memberId, wake)
+            }
         }
         if (r.has("tracking")) {
             val tracking = r.optBoolean("tracking", true)
@@ -83,6 +96,8 @@ object SyncManager {
         if (perm && tracking) {
             val last = prefs.lastSyncedUntil
             val start = SyncPlanner.windowStart(last, now)
+            if (last == null || start > last || prefs.usageObservedFrom == 0L) prefs.usageObservedFrom = start
+            payload.put("observed_from", prefs.usageObservedFrom)
             val snap = SessionBuilder(ignored = reader.ignoredPackages())
                 .build(reader.events(start, now), start, now)
             val fresh = SyncPlanner.onlyNew(snap, last)
@@ -110,6 +125,7 @@ object SyncManager {
                 payload.put("cur", JSONObject().put("pkg", snap.currentPkg).put("since", snap.currentSince))
             }
         } else {
+            prefs.usageObservedFrom = 0
             payload.put("screen_since", now)
         }
 

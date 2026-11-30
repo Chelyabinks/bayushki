@@ -100,6 +100,118 @@ def night_upload(client, token, pkg, name, cat, start, end):
     })
 
 
+def test_strike_allowance_counts_distinct_sessions_across_round_and_resets(env):
+    db, client = env
+    org = create(client)
+    friend = join(client, org["invite_code"], "Друг")
+    gid = db.member(friend["member_id"])["group_id"]
+    settings = rules.validate_settings({}, {"allowed_strikes": 2, "tracking_off_eliminates": False})
+    db.add_settings(gid, 0, settings)
+    second = last_night(db, gid)
+    versions = db.settings_versions(gid)
+    first = next(n for _, n in rules.nights_between(second.bed_ms - 24 * 60 * MIN, second.bed_ms, versions, 180))
+    backdate(db, friend["member_id"], ms=first.bed_ms)
+
+    def break_rule(night, offset=MIN):
+        t = night.bed_ms + offset
+        response = night_upload(client, friend["token"], "com.zhiliaoapp.musically", "TikTok", 2, t, t + 15 * SEC)
+        assert response.status_code == 200
+        return response.json()["game"]["state"]
+
+    assert break_rule(first) == "in"
+    assert break_rule(first) == "in"
+    member_id = friend["member_id"]
+    assert db.visible_strikes(gid, 1, member_id, first.wake_ms - 1) == {member_id: 1}
+    assert db.visible_strikes(gid, 1, org["member_id"], first.wake_ms - 1) == {}
+    assert db.visible_strikes(gid, 1, org["member_id"], first.wake_ms) == {member_id: 1}
+    assert break_rule(first, 3 * MIN) == "in"
+    assert db.visible_strikes(gid, 1, org["member_id"], first.wake_ms) == {member_id: 2}
+    assert break_rule(second) == "out"
+    new_round = db.start_round(gid)
+    assert db.visible_strikes(gid, new_round, member_id, now_ms()) == {}
+
+
+def test_viewer_timezone_controls_live_night_activity_and_catches(env, monkeypatch):
+    db, client = env
+    west = create(client)
+    east = join(client, west["invite_code"], "Восток")
+    west_id, east_id = west["member_id"], east["member_id"]
+    gid = db.member(west_id)["group_id"]
+    db.set_member_tz(east_id, 300, "Asia/Yekaterinburg")
+    db.add_settings(gid, 0, rules.validate_settings({}, {"allowed_strikes": 1, "tracking_off_eliminates": False}))
+    night = last_night(db, gid)
+    east_bed = night.bed_ms - 120 * MIN
+    east_wake = night.wake_ms - 120 * MIN
+    db.update_group(gid, round_started_at=east_bed - 60 * MIN)
+    backdate(db, west_id, east_id, ms=east_bed - 60 * MIN)
+    monkeypatch.setattr(main, "now_ms", lambda: east_bed + 10 * MIN)
+    t = east_bed + MIN
+    night_upload(client, east["token"], "com.zhiliaoapp.musically", "TikTok", 2, t, t + 15 * SEC)
+
+    def row():
+        members = client.get("/api/v1/members", headers=auth(west["token"])).json()["members"]
+        return next(m for m in members if m["id"] == east_id)
+
+    def dossier():
+        return client.get(f"/api/v1/members/{east_id}/timeline", params={"start": east_bed, "end": east_wake},
+                          headers=auth(west["token"])).json()
+
+    assert row()["strikes"] == 1
+    assert "TikTok" in row()["strike_details"][0]["reason"]
+    assert [s["name"] for s in dossier()["sessions"]] == ["TikTok"]
+    t += 2 * MIN
+    night_upload(client, east["token"], "com.zhiliaoapp.musically", "TikTok", 2, t, t + 15 * SEC)
+    assert row()["game"]["state"] == "out"
+    assert dossier()["member"]["game"]["state"] == "out"
+
+    monkeypatch.setattr(main, "now_ms", lambda: night.bed_ms + MIN)
+    assert row()["strikes"] == 0
+    assert row()["game"]["state"] == "in"
+    assert dossier()["sessions"] == []
+    assert dossier()["member"]["game"]["state"] == "in"
+
+
+def test_clean_night_requires_full_observation_and_no_violation(env):
+    db, client = env
+    org = create(client)
+    gid = db.member(org["member_id"])["group_id"]
+    db.add_settings(gid, 0, rules.validate_settings({}, {"allowed_strikes": 1, "tracking_off_eliminates": False}))
+    night = last_night(db, gid)
+    backdate(db, org["member_id"], ms=night.bed_ms)
+    token = org["token"]
+    assert upload(client, token, {"observed_from": night.bed_ms + MIN}).json()["clean_night"] is None
+    assert upload(client, token, {"observed_from": night.bed_ms}).json()["clean_night"] == night.wake_ms
+    t = night.bed_ms + MIN
+    night_upload(client, token, "com.zhiliaoapp.musically", "TikTok", 2, t, t + 15 * SEC)
+    assert upload(client, token, {"observed_from": night.bed_ms}).json()["clean_night"] is None
+
+
+@pytest.mark.parametrize("allowed_strikes", [0, 1, None])
+def test_clean_group_night_waits_for_everyone_and_rejects_any_catch(env, allowed_strikes):
+    db, client = env
+    org = create(client)
+    friend = join(client, org["invite_code"], "Друг")
+    gid = db.member(org["member_id"])["group_id"]
+    db.add_settings(gid, 0, rules.validate_settings({}, {
+        "allowed_strikes": allowed_strikes or 0, "tracking_off_eliminates": False,
+    }))
+    night = last_night(db, gid)
+    backdate(db, org["member_id"], friend["member_id"], ms=night.bed_ms)
+    payload = {"observed_from": night.bed_ms}
+    first = upload(client, org["token"], payload).json()
+    assert first["clean_night"] is None
+    assert first["personal_clean_night"] == night.wake_ms
+    if allowed_strikes is not None:
+        t = night.bed_ms + MIN
+        night_upload(client, friend["token"], "com.zhiliaoapp.musically", "TikTok", 2, t, t + 15 * SEC)
+    expected = night.wake_ms if allowed_strikes is None else None
+    friend_result = upload(client, friend["token"], payload).json()
+    own_result = upload(client, org["token"], payload).json()
+    assert friend_result["clean_night"] == own_result["clean_night"] == expected
+    assert friend_result["personal_clean_night"] == expected
+    assert own_result["personal_clean_night"] == night.wake_ms
+
+
 def test_elimination_and_manual_finish(env):
     db, client = env
     org = create(client)
@@ -361,14 +473,18 @@ def test_curfew_status_and_night_revealed_after_wake(env, monkeypatch):
     upload(client, a["token"], {"perm": True, "screen_on": True, "screen_since": t,
                                 "apps": {"com.calc": ["Калькулятор", -1]}, "cur": {"pkg": "com.calc", "since": t},
                                 "sessions": [["com.calc", t, t + 10 * MIN]]})
-    # У Ани сейчас отбой: друзья видят только «отбой», без приложения
-    monkeypatch.setattr(main.game, "night_phase", lambda db, g, m, now: "curfew" if m["name"] == "Аня" else "day")
+    # У обоих отбой: зрителю видно только «отбой», без приложения.
+    monkeypatch.setattr(main.game, "night_phase", lambda *args: "curfew")
     by = {m["name"]: m for m in client.get("/api/v1/members", headers=auth(org["token"])).json()["members"]}
     assert by["Аня"]["phase"] == "curfew" and by["Аня"]["status"]["state"] == "curfew"
     assert by["Аня"]["status"]["app_name"] is None
     # Сама Аня видит себя как есть
     own = {m["name"]: m for m in client.get("/api/v1/members", headers=auth(a["token"])).json()["members"]}
     assert own["Аня"]["status"]["state"] == "active"
+    # Если у зрителя день, приложение видно даже во время чужого отбоя.
+    monkeypatch.setattr(main.game, "night_phase", lambda db, g, m, now: "curfew" if m["name"] == "Аня" else "day")
+    by = {m["name"]: m for m in client.get("/api/v1/members", headers=auth(org["token"])).json()["members"]}
+    assert by["Аня"]["status"]["app_name"] == "Калькулятор"
     # За 40 минут до отбоя — видно приложение
     monkeypatch.setattr(main.game, "night_phase", lambda db, g, m, now: "pre")
     by = {m["name"]: m for m in client.get("/api/v1/members", headers=auth(org["token"])).json()["members"]}

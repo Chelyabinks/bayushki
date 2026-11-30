@@ -57,6 +57,23 @@ def test_join_and_wrong_code(env):
     assert client.get("/api/v1/me", headers=auth(j2["token"])).status_code == 200
 
 
+def test_rename_keeps_identity_and_checks_group_names(env):
+    _, group, client = env
+    member = join(client, group["invite_code"], "Вася")
+    friend = join(client, group["invite_code"], "Оля")
+    headers = auth(member["token"])
+    url = "/api/v1/me"
+
+    assert client.put(url, json={"name": "Ник"}).status_code == 401
+    assert client.put(url, headers=headers, json={"name": "оля"}).status_code == 409
+    assert client.put(url, headers=headers, json={"name": "   "}).status_code == 422
+    renamed = client.put(url, headers=headers, json={"name": "  Новый ник  "})
+    assert renamed.json() == {"name": "Новый ник"}
+    assert client.get(url, headers=headers).json()["member_id"] == member["member_id"]
+    roster = client.get("/api/v1/members", headers=auth(friend["token"])).json()["members"]
+    assert next(row for row in roster if row["id"] == member["member_id"])["name"] == "Новый ник"
+
+
 def test_join_rate_limit(env):
     _, _, client = env
     for _ in range(10):
@@ -143,6 +160,25 @@ def test_other_group_hidden(env):
     assert r.status_code == 404
     names = [m["name"] for m in client.get("/api/v1/members", headers=auth(x["token"])).json()["members"]]
     assert names == ["Икс"]
+
+
+def test_eliminated_member_can_open_group_during_curfew(env, monkeypatch):
+    db, group, client = env
+    out = join(client, group["invite_code"], "Аня")
+    active = join(client, group["invite_code"], "Боря")
+    db.eliminate(out["member_id"], now_ms(), "Тестовый вылет")
+    monkeypatch.setattr(main.game, "describe_night", lambda *args, **kwargs: {"in_night": True})
+    monkeypatch.setattr(main.game, "night_phase", lambda *args, **kwargs: "curfew")
+
+    response = client.get("/api/v1/members", headers=auth(out["token"]))
+    assert response.status_code == 200
+    result = response.json()
+    assert result["night"]["in_night"] is False
+    assert next(m for m in result["members"] if m["is_me"])["game"]["state"] == "out"
+    assert next(m for m in result["members"] if not m["is_me"])["status"]["state"] == "curfew"
+
+    response = client.get("/api/v1/members", headers=auth(active["token"]))
+    assert response.json()["night"]["in_night"] is True
 
 
 def test_no_token(env):

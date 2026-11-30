@@ -98,6 +98,30 @@ CREATE TABLE IF NOT EXISTS night_cancels(
     at_ms INTEGER NOT NULL,
     PRIMARY KEY (group_id, wake_date)
 );
+CREATE TABLE IF NOT EXISTS round_strikes(
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    round_no INTEGER NOT NULL,
+    wake_date TEXT NOT NULL,
+    reveal_at INTEGER NOT NULL,
+    PRIMARY KEY (member_id, round_no, wake_date)
+);
+CREATE TABLE IF NOT EXISTS strike_episodes(
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    round_no INTEGER NOT NULL,
+    wake_date TEXT NOT NULL,
+    reveal_at INTEGER NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    PRIMARY KEY (member_id, round_no, wake_date, start_ms)
+);
+CREATE TABLE IF NOT EXISTS clean_night_checks(
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    round_no INTEGER NOT NULL,
+    wake_date TEXT NOT NULL,
+    bed_ms INTEGER NOT NULL,
+    wake_ms INTEGER NOT NULL,
+    PRIMARY KEY (member_id, round_no, wake_date)
+);
 """
 
 # Буквы и цифры без похожих (0/O, 1/I/L), чтобы код было легко продиктовать.
@@ -136,6 +160,14 @@ class Database:
                           "members", "group_settings", "groups"):
                     c.execute(f"DROP TABLE IF EXISTS {t}")
             c.executescript(SCHEMA)
+            if "reason" not in {r[1] for r in c.execute("PRAGMA table_info(strike_episodes)")}:
+                c.execute("ALTER TABLE strike_episodes ADD COLUMN reason TEXT")
+            c.execute("""INSERT OR IGNORE INTO strike_episodes
+                         (member_id, round_no, wake_date, reveal_at, start_ms, end_ms)
+                         SELECT old.member_id, old.round_no, old.wake_date, old.reveal_at, 0, 0
+                         FROM round_strikes old
+                         WHERE NOT EXISTS (SELECT 1 FROM strike_episodes s
+                           WHERE s.member_id=old.member_id AND s.round_no=old.round_no AND s.wake_date=old.wake_date)""")
             # Колонки, добавленные позже, — без потери данных.
             cols = {r[1] for r in c.execute("PRAGMA table_info(members)")}
             for col, typ in (("tz_offset_min", "INTEGER"), ("tz_id", "TEXT")):
@@ -258,6 +290,16 @@ class Database:
                 c.execute("UPDATE groups SET owner_id=? WHERE id=? AND owner_id IS NULL", (member_id, group_id))
             return c.execute("SELECT * FROM members WHERE id=?", (member_id,)).fetchone(), token
 
+    def rename_member(self, member_id: int, group_id: int, name: str) -> None:
+        with self._write_lock, self.conn() as c:
+            names = c.execute(
+                "SELECT name FROM members WHERE group_id=? AND active=1 AND id<>?",
+                (group_id, member_id),
+            )
+            if any(row["name"].casefold() == name.casefold() for row in names):
+                raise NameTaken
+            c.execute("UPDATE members SET name=? WHERE id=? AND active=1", (name, member_id))
+
     def member_by_token(self, token: str) -> sqlite3.Row | None:
         return self.conn().execute(
             "SELECT * FROM members WHERE token_hash=? AND active=1", (hash_token(token),)
@@ -268,9 +310,9 @@ class Database:
             "SELECT * FROM members WHERE id=? AND active=1", (member_id,)
         ).fetchone()
 
-    def group_members(self, group_id: int) -> list[sqlite3.Row]:
+    def group_members(self, group_id: int, *, include_inactive: bool = False) -> list[sqlite3.Row]:
         return self.conn().execute(
-            "SELECT * FROM members WHERE group_id=? AND active=1 ORDER BY id", (group_id,)
+            "SELECT * FROM members WHERE group_id=? AND (active=1 OR ?) ORDER BY id", (group_id, include_inactive)
         ).fetchall()
 
     def all_members(self) -> list[sqlite3.Row]:
@@ -291,6 +333,83 @@ class Database:
                                     (g["id"],)).fetchone()
                     c.execute("UPDATE groups SET owner_id=? WHERE id=?", (nxt["id"] if nxt else None, g["id"]))
             return ok
+
+    def forgive_strike(self, member_id: int, round_no: int, wake_date: str, reveal_at: int,
+                       start: int, end: int, allowed: int, reason: str) -> bool:
+        with self._write_lock, self.conn() as c:
+            rows = c.execute(
+                "SELECT wake_date, start_ms, end_ms, reason FROM strike_episodes WHERE member_id=? AND round_no=?",
+                (member_id, round_no),
+            ).fetchall()
+            same_night = [row for row in rows if row["wake_date"] == wake_date]
+            if any(row["start_ms"] < end and row["end_ms"] > start for row in same_night):
+                c.execute("""UPDATE strike_episodes SET reason=?
+                             WHERE member_id=? AND round_no=? AND wake_date=? AND start_ms<? AND end_ms>?
+                               AND reason IS NULL""", (reason, member_id, round_no, wake_date, end, start))
+                return True
+            if any(row["start_ms"] == 0 for row in same_night):
+                c.execute("""UPDATE strike_episodes SET start_ms=?, end_ms=?, reason=?
+                             WHERE member_id=? AND round_no=? AND wake_date=? AND start_ms=0""",
+                          (start, end, reason, member_id, round_no, wake_date))
+                return True
+            if len(rows) >= allowed:
+                return False
+            c.execute("INSERT INTO strike_episodes VALUES(?, ?, ?, ?, ?, ?, ?)",
+                      (member_id, round_no, wake_date, reveal_at, start, end, reason))
+            return True
+
+    def confirm_clean_night(self, member_id: int, round_no: int, wake_date: str, bed: int, wake: int) -> None:
+        with self._write_lock, self.conn() as c:
+            c.execute("INSERT OR REPLACE INTO clean_night_checks VALUES(?, ?, ?, ?, ?)",
+                      (member_id, round_no, wake_date, bed, wake))
+
+    def personal_clean_wake(self, member_id: int, round_no: int, now: int) -> int | None:
+        return self.conn().execute(
+            """SELECT MAX(c.wake_ms) FROM clean_night_checks c JOIN members m ON m.id=c.member_id
+               WHERE c.member_id=? AND c.round_no=? AND c.wake_ms>? AND c.wake_ms<=?
+                 AND (m.eliminated_at IS NULL OR m.eliminated_at>c.wake_ms)
+                 AND NOT EXISTS (SELECT 1 FROM strike_episodes s WHERE s.member_id=c.member_id
+                                 AND s.round_no=c.round_no AND s.wake_date=c.wake_date)
+                 AND NOT EXISTS (SELECT 1 FROM night_cancels n WHERE n.group_id=m.group_id
+                                 AND n.wake_date=c.wake_date)""",
+            (member_id, round_no, now - 48 * 3_600_000, now),
+        ).fetchone()[0]
+
+    def clean_night_checks(self, group_id: int, round_no: int, wake_date: str) -> dict[int, tuple[int, int]]:
+        rows = self.conn().execute(
+            """SELECT c.member_id, c.bed_ms, c.wake_ms
+               FROM clean_night_checks c JOIN members m ON m.id=c.member_id
+               WHERE m.group_id=? AND c.round_no=? AND c.wake_date=?""",
+            (group_id, round_no, wake_date),
+        )
+        return {row["member_id"]: (row["bed_ms"], row["wake_ms"]) for row in rows}
+
+    def night_has_strikes(self, group_id: int, round_no: int, wake_date: str) -> bool:
+        return self.conn().execute(
+            """SELECT 1 FROM strike_episodes s JOIN members m ON m.id=s.member_id
+               WHERE m.group_id=? AND s.round_no=? AND s.wake_date=? LIMIT 1""",
+            (group_id, round_no, wake_date),
+        ).fetchone() is not None
+
+    def visible_strikes(self, group_id: int, round_no: int, viewer_id: int, now: int) -> dict[int, int]:
+        strikes = self.strike_details(group_id, round_no, viewer_id, now)
+        return {member_id: len(episodes) for member_id, episodes in strikes.items()}
+
+    def strike_details(self, group_id: int, round_no: int, viewer_id: int, now: int,
+                       *, live: bool = False) -> dict[int, list[dict]]:
+        rows = self.conn().execute(
+            """SELECT s.member_id, s.start_ms, s.reason
+               FROM strike_episodes s JOIN members m ON m.id=s.member_id
+               LEFT JOIN night_cancels n ON n.group_id=m.group_id AND n.wake_date=s.wake_date
+               WHERE m.group_id=? AND s.round_no=?
+                 AND (? OR s.member_id=? OR s.reveal_at<=? OR n.at_ms<=?)
+               ORDER BY s.start_ms DESC, s.reveal_at DESC""",
+            (group_id, round_no, live, viewer_id, now, now),
+        )
+        out = {}
+        for row in rows:
+            out.setdefault(row["member_id"], []).append({"at": row["start_ms"], "reason": row["reason"]})
+        return out
 
     def eliminate(self, member_id: int, at_ms: int, reason: str) -> bool:
         with self._write_lock, self.conn() as c:

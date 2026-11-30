@@ -20,6 +20,7 @@ data class JoinResult(
 
 /** Положение в игре: в игре / вылетел / победитель. */
 data class GameState(val state: String, val at: Long?, val reason: String?)
+data class Strike(val at: Long, val reason: String?)
 
 data class MemberRow(
     val id: Long, val name: String, val isMe: Boolean, val isOwner: Boolean,
@@ -28,9 +29,14 @@ data class MemberRow(
     val tzOffsetMin: Int? = null, val tzId: String? = null,
     /** curfew — у него сейчас отбой; pre — меньше 40 минут до отбоя; day — день. */
     val phase: String = "day",
+    val strikes: Int = 0,
+    val strikeDetails: List<Strike> = emptyList(),
 )
 
-data class MembersInfo(val members: List<MemberRow>, val round: Int, val inNight: Boolean, val roundInfo: RoundInfo?)
+data class MembersInfo(
+    val members: List<MemberRow>, val round: Int, val inNight: Boolean, val roundInfo: RoundInfo?,
+    val bedMs: Long?, val wakeMs: Long?,
+)
 
 /** Испытание: длина в ночах, сколько прошло, итог. finishKind: time | manual | all_out. */
 data class RoundInfo(
@@ -69,6 +75,7 @@ data class GroupSettings(
     val trackingOffEliminates: Boolean,
     val roundNights: Int,
     val ownAppS: Int,
+    val allowedStrikes: Int = 0,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("bedtime", bedtime).put("wake", wake)
@@ -80,6 +87,7 @@ data class GroupSettings(
         .put("tracking_off_eliminates", trackingOffEliminates)
         .put("round_nights", roundNights)
         .put("own_app_s", ownAppS)
+        .put("allowed_strikes", allowedStrikes)
 
     companion object {
         fun from(o: JSONObject) = GroupSettings(
@@ -95,6 +103,7 @@ data class GroupSettings(
             trackingOffEliminates = o.optBoolean("tracking_off_eliminates", true),
             roundNights = o.optInt("round_nights", 7),
             ownAppS = o.optInt("own_app_s", 300),
+            allowedStrikes = o.optInt("allowed_strikes"),
         )
     }
 }
@@ -137,6 +146,9 @@ class Api(private val baseUrl: String, private val token: String?) {
         return registration(request("POST", "/api/v1/groups", body))
     }
 
+    suspend fun rename(name: String): String =
+        request("PUT", "/api/v1/me", JSONObject().put("name", name)).getString("name")
+
     suspend fun leave() {
         request("POST", "/api/v1/leave", JSONObject())
     }
@@ -151,6 +163,8 @@ class Api(private val baseUrl: String, private val token: String?) {
             r.optInt("round", 1),
             r.optJSONObject("night")?.optBoolean("in_night") ?: false,
             r.optJSONObject("round_info")?.let { roundInfo(it) },
+            r.optJSONObject("night")?.optLongOrNull("bed_ms"),
+            r.optJSONObject("night")?.optLongOrNull("wake_ms"),
         )
     }
 
@@ -246,6 +260,10 @@ class Api(private val baseUrl: String, private val token: String?) {
         tzOffsetMin = o.optJSONObject("tz")?.let { if (it.isNull("offset_min")) null else it.getInt("offset_min") },
         tzId = o.optJSONObject("tz")?.optStringOrNull("id"),
         phase = o.optString("phase", "day"),
+        strikes = o.optInt("strikes"),
+        strikeDetails = o.optJSONArray("strike_details")?.objects().orEmpty().map {
+            Strike(it.getLong("at"), it.optStringOrNull("reason"))
+        },
     )
 
     private fun game(o: JSONObject?) =
@@ -265,6 +283,7 @@ class Api(private val baseUrl: String, private val token: String?) {
             val conn = URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection
             try {
                 conn.requestMethod = method
+                conn.useCaches = false
                 conn.connectTimeout = 15_000
                 conn.readTimeout = 30_000
                 conn.setRequestProperty("Accept", "application/json")

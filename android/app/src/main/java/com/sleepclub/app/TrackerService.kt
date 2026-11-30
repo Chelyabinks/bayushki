@@ -92,9 +92,9 @@ class TrackerService : Service() {
 
     companion object {
         private const val TAG = "SleepService"
-        private const val FIRST_DELAY_MS = 60_000L
+        private const val FIRST_DELAY_MS = 30_000L
         private const val INTERVAL_MS = 5 * 60_000L
-        private const val NIGHT_INTERVAL_MS = 60_000L
+        private const val NIGHT_INTERVAL_MS = 30_000L
         fun stop(ctx: Context) {
             ctx.stopService(Intent(ctx, TrackerService::class.java))
         }

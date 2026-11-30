@@ -18,13 +18,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -46,10 +50,12 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sleepclub.app.Api
+import com.sleepclub.app.NightMessages
 import com.sleepclub.app.Prefs
 import com.sleepclub.app.Timeline
 import com.sleepclub.core.Texts
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -70,6 +76,50 @@ fun MemberScreen(memberId: Long, name: String, no: Int, resumeTick: Int, onBack:
     var error by remember { mutableStateOf<String?>(null) }
     // Текущие отбой и подъём группы: у каждого они наступают по его местному времени.
     var schedule by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val scope = rememberCoroutineScope()
+    val isMe = memberId == prefs.memberId
+    var savedName by rememberSaveable(memberId) { mutableStateOf<String?>(null) }
+    val displayName = savedName ?: data?.member?.name ?: name
+    var draftName by rememberSaveable(memberId) { mutableStateOf<String?>(null) }
+    var renameError by remember { mutableStateOf<String?>(null) }
+    var savingName by remember { mutableStateOf(false) }
+
+    draftName?.let { draft ->
+        AlertDialog(
+            onDismissRequest = { if (!savingName) draftName = null },
+            title = { Text("Сменить ник") },
+            text = {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draftName = it.take(32); renameError = null },
+                    label = { Text("Ник") },
+                    singleLine = true,
+                    enabled = !savingName,
+                    isError = renameError != null,
+                    supportingText = { renameError?.let { Text(it) } },
+                )
+            },
+            confirmButton = {
+                TextButton(enabled = !savingName && draft.isNotBlank(), onClick = {
+                    savingName = true
+                    scope.launch {
+                        try {
+                            val updated = Api(prefs.serverUrl, prefs.token).rename(draft.trim())
+                            prefs.myName = updated
+                            savedName = updated
+                            draftName = null
+                        } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            renameError = e.message ?: "Не удалось сменить ник"
+                        } finally {
+                            savingName = false
+                        }
+                    }
+                }) { Text("Сохранить") }
+            },
+            dismissButton = { TextButton(enabled = !savingName, onClick = { draftName = null }) { Text("Отмена") } },
+        )
+    }
 
     val dayStart = date.atStartOfDay(zone).toInstant().toEpochMilli()
     val dayEnd = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
@@ -80,12 +130,13 @@ fun MemberScreen(memberId: Long, name: String, no: Int, resumeTick: Int, onBack:
             try {
                 val api = Api(prefs.serverUrl, prefs.token)
                 data = api.timeline(memberId, dayStart, dayEnd)
-                schedule = runCatching { api.group().settings.let { it.bedtime to it.wake } }.getOrNull() ?: schedule
+                schedule = api.group().settings.let { it.bedtime to it.wake }
                 error = null
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 error = e.message ?: "Нет связи с сервером"
             }
-            delay(60_000)
+            delay(5_000)
         }
     }
 
@@ -103,7 +154,7 @@ fun MemberScreen(memberId: Long, name: String, no: Int, resumeTick: Int, onBack:
             Text("ЛИЧНОЕ ДЕЛО № %02d".format(no), style = monoLabel())
         }
 
-        Box(
+        Column(
             Modifier.padding(start = 12.dp, end = 12.dp, bottom = 16.dp).fillMaxSize()
                 .shadow(16.dp, RoundedCornerShape(3.dp), ambientColor = Color.Black, spotColor = Color.Black)
                 .clip(RoundedCornerShape(3.dp))
@@ -118,7 +169,7 @@ fun MemberScreen(memberId: Long, name: String, no: Int, resumeTick: Int, onBack:
                 },
         ) {
             Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 22.dp),
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 // Протокол за выбранный день, с листанием по дням
@@ -131,8 +182,30 @@ fun MemberScreen(memberId: Long, name: String, no: Int, resumeTick: Int, onBack:
                         modifier = Modifier.clickable(enabled = canNext) { dateStr = date.plusDays(1).toString() }
                             .padding(start = 12.dp, top = 4.dp, bottom = 4.dp))
                 }
-                Text(name.uppercase(), style = TextStyle(fontFamily = AppFonts.display, fontSize = 44.sp, lineHeight = 44.sp, color = Palette.Ink))
+                Box(Modifier.fillMaxWidth()) {
+                    Text(
+                        displayName.uppercase(),
+                        modifier = if (isMe) Modifier.clickable(onClickLabel = "Сменить ник") {
+                            renameError = null
+                            draftName = displayName
+                        } else Modifier,
+                        style = TextStyle(fontFamily = AppFonts.display, fontSize = 44.sp, lineHeight = 44.sp, color = Palette.Ink),
+                    )
+                    Box(Modifier.matchParentSize(), contentAlignment = Alignment.TopEnd) {
+                        val stampMod = Modifier.padding(end = 4.dp)
+                        when (data?.member?.game?.state) {
+                            "out" -> Stamp("ВЫБЫЛ", Palette.StampRed, stampMod, -14f, size = 30, alpha = 0.82f)
+                            "winner" -> Stamp("ВЫСПАЛСЯ", Palette.StampViolet, stampMod, -10f, size = 24)
+                        }
+                    }
+                }
+            }
 
+            Column(
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(start = 20.dp, end = 20.dp, bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
                 error?.let { Text(it, color = Palette.InkRed, fontSize = 14.sp) }
                 val d = data
                 if (d == null) {
@@ -187,8 +260,9 @@ fun MemberScreen(memberId: Long, name: String, no: Int, resumeTick: Int, onBack:
                     }
                 }
                 if (memberId != prefs.memberId) {
-                    Text("Приложения друзей видно за 40 минут до их отбоя, а что они делали ночью — после их подъёма. " +
-                        "Днём — только «в телефоне или нет».", color = Palette.InkMuted, fontSize = 13.sp)
+                    Text("Приложения друзей видны за 40 минут до их отбоя и за ночь. " +
+                        "Пока у тебя отбой, текущие ночи друзей скрыты. Днём видно, пользуются ли они телефоном.",
+                        color = Palette.InkMuted, fontSize = 13.sp)
                 }
 
                 if (d.totals.isNotEmpty()) {
@@ -215,7 +289,7 @@ fun MemberScreen(memberId: Long, name: String, no: Int, resumeTick: Int, onBack:
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        if (m.game.state == "out") "Не расстраивайся.\nЗавтра ляжешь пораньше." else "Спи крепко.\nЗавтра снова проверю.",
+                        if (m.game.state == "out") NightMessages.out(m.id, m.game.at) else "Спи крепко.\nЗавтра снова проверю.",
                         style = TextStyle(fontFamily = AppFonts.hand, fontWeight = FontWeight.Medium, fontSize = 24.sp,
                             lineHeight = 25.sp, color = Palette.InkCare),
                         modifier = Modifier.weight(1f),
@@ -227,12 +301,6 @@ fun MemberScreen(memberId: Long, name: String, no: Int, resumeTick: Int, onBack:
                         Text("ДЕЖУРНЫЙ", style = monoLabel(10, Palette.InkMuted, 1.0))
                     }
                 }
-            }
-            val stampMod = Modifier.align(Alignment.TopEnd).padding(top = 92.dp, end = 18.dp)
-            when (data?.member?.game?.state) {
-                "out" -> Stamp("ВЫБЫЛ", Palette.StampRed, stampMod, -14f, size = 30, alpha = 0.82f)
-                "winner" -> Stamp("ВЫСПАЛСЯ", Palette.StampViolet, stampMod, -10f, size = 24)
-                else -> {}
             }
         }
     }

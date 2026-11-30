@@ -110,6 +110,23 @@ class Prefs(context: Context) {
 
     fun isNight(now: Long = System.currentTimeMillis()): Boolean = now in nightBedMs until nightWakeMs
 
+    var usageObservedFrom: Long
+        get() = p.getLong("usage_observed_from", 0)
+        set(value) = p.edit { putLong("usage_observed_from", value) }
+
+    fun rememberStrikes(round: Int, strikes: Int): Boolean {
+        val old = if (p.getInt("strike_round", 0) == round) p.getInt("strike_count", 0) else 0
+        p.edit { putInt("strike_round", round); putInt("strike_count", strikes) }
+        return strikes > old
+    }
+
+    fun rememberCleanNight(wake: Long, personal: Boolean = false): Boolean {
+        val key = if (personal) "personal_clean_wake" else "clean_wake"
+        if (wake <= p.getLong(key, 0)) return false
+        p.edit { putLong(key, wake) }
+        return true
+    }
+
     fun saveRegistration(r: JoinResult) {
         token = r.token
         memberId = r.memberId
@@ -121,12 +138,14 @@ class Prefs(context: Context) {
         lastEventId = -1
         tracking = true
         gameState = "in"
+        p.edit { remove("usage_observed_from"); remove("strike_round"); remove("strike_count"); remove("clean_wake"); remove("personal_clean_wake") }
     }
 
     /** Вышел из группы или выгнали: забываем всё, кроме адреса сервера и пройденных настроек телефона. */
     fun clearRegistration() = p.edit {
         listOf("token", "member_id", "my_name", "group_name", "invite_code", "is_owner", "last_synced_until",
-            "last_event_id", "night_bed", "night_wake", "tracking", "game_state").forEach { remove(it) }
+            "last_event_id", "night_bed", "night_wake", "tracking", "game_state",
+            "usage_observed_from", "strike_round", "strike_count", "clean_wake", "personal_clean_wake").forEach { remove(it) }
         putBoolean("onboarding_done", false)
     }
 

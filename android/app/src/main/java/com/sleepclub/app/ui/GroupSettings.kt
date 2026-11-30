@@ -151,6 +151,11 @@ fun GroupSettingsScreen(onBack: () -> Unit) {
                 Text("Лимиты после отбоя", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
                 Stepper("Одна сессия, не дольше", d.maxSessionS, 30, 3600, 30, ::dur) { draft = d.copy(maxSessionS = it) }
                 Stepper("Все заходы за ночь, не больше", d.nightTotalS, 60, 7200, 60, ::dur) { draft = d.copy(nightTotalS = it) }
+                Stepper("Поимок до вылета", d.allowedStrikes, 0, 30, 1, { it.toString() }) {
+                    draft = d.copy(allowedStrikes = it)
+                }
+                Text("Лимит на весь челлендж. За ночь можно попасться несколько раз, но один заход считается один раз. При нуле вылетаешь сразу.",
+                    color = Palette.Muted)
                 Stepper("Запрещённые приложения — вылет за", d.forbiddenS, 1, 600, 5, ::dur) { draft = d.copy(forbiddenS = it) }
                 Stepper("В «Баюшках» не считается", d.ownAppS, 0, 3600, 60, { if (it == 0) "0" else dur(it) }) {
                     draft = d.copy(ownAppS = it)

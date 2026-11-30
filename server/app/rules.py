@@ -124,6 +124,7 @@ DEFAULT_SETTINGS: dict = {
     "tracking_off_eliminates": True,
     "round_nights": 7,  # сколько ночей длится испытание (считая от старта раунда)
     "own_app_s": 300,  # сколько можно провести в самих «Баюшках» за ночь
+    "allowed_strikes": 0,
 }
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -164,6 +165,7 @@ def validate_settings(current: dict, patch: dict) -> dict:
     int_in("forbidden_s", 1, 600, "Запрещённые приложения, секунд")
     int_in("round_nights", 1, 365, "Длина испытания, ночей")
     int_in("own_app_s", 0, 3600, "Время в «Баюшках» за ночь, секунд")
+    int_in("allowed_strikes", 0, 30, "Допустимые поимки за испытание")
 
     cats = s["forbidden_categories"]
     if not isinstance(cats, list) or any(c not in CATEGORIES for c in cats):
@@ -384,6 +386,12 @@ def _crossing(pieces: list[Interval], already: int, limit: int) -> int | None:
 def evaluate_night(night: Night, s: dict, rules: AppRules, used: list[Interval],
                    sessions: list[tuple[str, int, int]], window_start: int | None = None,
                    window_end: int | None = None) -> Verdict | None:
+    return next((v for _, _, v in night_incidents(night, s, rules, used, sessions, window_start, window_end)), None)
+
+
+def night_incidents(night: Night, s: dict, rules: AppRules, used: list[Interval],
+                    sessions: list[tuple[str, int, int]], window_start: int | None = None,
+                    window_end: int | None = None) -> list[tuple[int, int, Verdict]]:
     """Первое нарушение за ночь или None.
 
     window_start — участник вступил посреди ночи; window_end — отбой отменили досрочно.
@@ -393,7 +401,7 @@ def evaluate_night(night: Night, s: dict, rules: AppRules, used: list[Interval],
     lo = max(night.bed_ms, window_start or night.bed_ms, night.rules_from_ms or night.bed_ms)
     hi = min(night.wake_ms, window_end or night.wake_ms)
     if lo >= hi:
-        return None
+        return []
 
     def clip(a: int, b: int) -> Interval | None:
         a, b = max(a, lo), min(b, hi)
@@ -427,22 +435,41 @@ def evaluate_night(night: Night, s: dict, rules: AppRules, used: list[Interval],
 
     # 1–2. Разблокированный телефон: длинная сессия и сумма за ночь.
     total = 0
-    for sess in _union(used_clipped, SESSION_JOIN_GAP_MS):
+    phone_sessions = _union(used_clipped, SESSION_JOIN_GAP_MS)
+    for sess in phone_sessions:
         pieces = _subtract(sess, holes)
-        found = False
         t = _crossing(pieces, 0, s["max_session_s"] * 1000)
         if t is not None:
             verdicts.append(Verdict(t, "session", _app_at(apps, t), sum(e - a for a, e in pieces)))
-            found = True
-        t = _crossing(pieces, total, s["night_total_s"] * 1000)
+        limit = s["night_total_s"] * 1000
+        t = _crossing(pieces, total, limit) if total <= limit else None
         if t is not None:
             verdicts.append(Verdict(t, "total", _app_at(apps, t), s["night_total_s"] * 1000))
-            found = True
         total += sum(e - a for a, e in pieces)
-        if found:
-            break  # дальше смотреть незачем: нас интересует самое раннее нарушение
 
-    return min(verdicts, key=lambda v: v.at_ms) if verdicts else None
+    # Продолжение одной сессии и несколько сработавших в ней правил дают одну поимку.
+    episodes = _union(phone_sessions + [(a, b) for _, a, b in forb], SESSION_JOIN_GAP_MS)
+    index = 0
+    for a, b in episodes:
+        pieces = []
+        while index < len(forb) and forb[index][1] < b:
+            _, lo, hi = forb[index]
+            pieces.append((lo, hi))
+            index += 1
+        t = _crossing(_union(pieces), 0, s["forbidden_s"] * 1000 - 1)
+        if t is not None:
+            verdicts.append(Verdict(t, "forbidden", _app_at(apps, t), s["forbidden_s"] * 1000))
+    ordered = iter(sorted(verdicts, key=lambda v: v.at_ms))
+    verdict = next(ordered, None)
+    incidents = []
+    for a, b in episodes:
+        while verdict is not None and verdict.at_ms < a:
+            verdict = next(ordered, None)
+        if verdict is not None and verdict.at_ms <= b:
+            incidents.append((a, b, verdict))
+            while verdict is not None and verdict.at_ms <= b:
+                verdict = next(ordered, None)
+    return incidents
 
 
 def _app_at(apps: list[tuple[str, int, int]], t: int) -> str | None:
@@ -480,11 +507,13 @@ def rules_text(s: dict) -> list[str]:
         f"Отбой в {s['bedtime']}, подъём в {s['wake']}.",
         f"Одна сессия после отбоя — не дольше {dur(s['max_session_s'])}.",
         f"Все заходы за ночь в сумме — не больше {dur(s['night_total_s'])}.",
-        f"Запрещённые приложения ({names}) — вылет за {dur(s['forbidden_s'])}.",
+        f"Запрещённые приложения ({names}) — нарушение за {dur(s['forbidden_s'])}.",
         "Заблокированный экран и звонки не считаются.",
         f"Первые {dur(s.get('own_app_s', 300))} за ночь в самих «Баюшках» не считаются, дальше — как обычное время."
         if s.get("own_app_s", 300) else "Время в самих «Баюшках» после отбоя считается как обычное.",
-        "Нарушил — вылетел из игры.",
+        f"Допустимых поимок за испытание: {s['allowed_strikes']}. "
+        "Несколько нарушений за один заход считаются одной поимкой. Следующая поимка после лимита ведёт к вылету."
+        if s.get("allowed_strikes", 0) else "Нарушил — вылетел из игры.",
         f"Испытание длится {s['round_nights']} {nights_word(s['round_nights'])}. "
         "Побеждают все, кто продержится до конца.",
     ]

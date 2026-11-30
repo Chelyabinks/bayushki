@@ -14,11 +14,15 @@ object Notifications {
     const val CH_ALERTS = "alerts"
     const val CH_UPDATES = "updates"
     const val CH_NEWS = "news"
+    const val CH_CAUGHT = "caught"
     const val ID_SERVICE = 1
     const val ID_ALERT = 2
     const val ID_UPDATE = 3
     const val ID_NEWS = 4
     const val ID_ELIMINATED = 5
+    const val ID_CAUGHT = 6
+    const val ID_CLEAN = 7
+    const val ID_PERSONAL_CLEAN = 8
 
     fun createChannels(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -35,6 +39,12 @@ object Notifications {
                 NotificationChannel(CH_NEWS, "Новости группы", NotificationManager.IMPORTANCE_DEFAULT).apply {
                     description = "Кто вылетел и кто победил. Приходят только после подъёма"
                 },
+                NotificationChannel(CH_CAUGHT, "Поимка после отбоя", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Личная отметка о поимке или вылете"
+                    enableVibration(true)
+                    vibrationPattern = longArrayOf(0, 350, 120, 450, 120, 550)
+                    setSound(null, null)
+                },
             )
         )
     }
@@ -48,8 +58,8 @@ object Notifications {
     fun serviceNotification(ctx: Context): Notification =
         NotificationCompat.Builder(ctx, CH_SERVICE)
             .setSmallIcon(R.drawable.ic_moon)
-            .setContentTitle("Баюшки")
-            .setContentText("Работаю тихо: отправляю данные, только пока экран включён")
+            .setContentTitle("💗 Вы под присмотром")
+            .setContentText("Мониторинг вашей активности ведётся исправно. Приятного отдыха!")
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setOngoing(true)
             .setSilent(true)
@@ -69,15 +79,29 @@ object Notifications {
             .build())
 
     /** О своём вылете человек узнаёт сразу, даже ночью: он уже не в игре, провоцировать нечего. */
-    fun showEliminated(ctx: Context, reason: String?) = notify(ctx, ID_ELIMINATED,
-        NotificationCompat.Builder(ctx, CH_NEWS)
+    fun showEliminated(ctx: Context, reason: String?) {
+        val text = listOfNotNull(NightMessages.elimination(), reason).joinToString("\n")
+        personal(ctx, ID_ELIMINATED, CH_CAUGHT, "💀 Ты вылетел из игры 😭", text, force = true)
+    }
+
+    fun showCaught(ctx: Context) = personal(ctx, ID_CAUGHT, CH_CAUGHT, "🚨 Поимка после отбоя! 📱",
+        "🧾 Нарушение записано. НЕМЕДЛЕННО ПЕРЕСТАНЬ ИСПОЛЬЗОВАТЬ ТЕЛЕФОН!📵", force = true)
+
+    fun showCleanNight(ctx: Context, memberId: Long, wake: Long) =
+        personal(ctx, ID_CLEAN, CH_NEWS, "🥳 Вся группа прошла ночь без поимок! 🏅💤", NightMessages.clean(memberId, wake))
+
+    fun showPersonalCleanNight(ctx: Context, memberId: Long, wake: Long) =
+        personal(ctx, ID_PERSONAL_CLEAN, CH_NEWS, "🏅 Твоя ночь без поимок 🌙", NightMessages.personalClean(memberId, wake))
+
+    private fun personal(ctx: Context, id: Int, channel: String, title: String, text: String, force: Boolean = false) =
+        notify(ctx, id, NotificationCompat.Builder(ctx, channel)
             .setSmallIcon(R.drawable.ic_moon)
-            .setContentTitle("💀 Ты вылетел из игры")
-            .setContentText(reason ?: "Нарушение правил отбоя")
-            .setStyle(NotificationCompat.BigTextStyle().bigText(reason ?: "Нарушение правил отбоя"))
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(openApp(ctx))
             .setAutoCancel(true)
-            .build(), force = true)
+            .build(), force)
 
     fun showProblem(ctx: Context, text: String) = notify(ctx, ID_ALERT,
         NotificationCompat.Builder(ctx, CH_ALERTS)

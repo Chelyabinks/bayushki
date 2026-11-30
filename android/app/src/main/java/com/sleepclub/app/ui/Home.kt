@@ -53,6 +53,7 @@ import com.sleepclub.app.GroupInfo
 import com.sleepclub.app.Health
 import com.sleepclub.app.MemberRow
 import com.sleepclub.app.MembersInfo
+import com.sleepclub.app.NightMessages
 import com.sleepclub.app.Oem
 import com.sleepclub.app.Prefs
 import com.sleepclub.app.RoundInfo
@@ -94,13 +95,13 @@ fun HomeScreen(
     DisposableEffect(prefs) {
         val unsubscribe = prefs.observeGameState { state ->
             myGameState = state
-            if (state == "out") refreshKey++
+            refreshKey++
         }
         myGameState = prefs.gameState
         onDispose { unsubscribe() }
     }
 
-    // Данные — раз в 30 секунд, пока экран открыт.
+    // Быстро обновляем группу, пока открыт экран.
     LaunchedEffect(resumeTick, refreshKey) {
         while (true) {
             checks = Health.checks(ctx)
@@ -110,12 +111,12 @@ fun HomeScreen(
                     prefs.isOwner = it.isOwner
                     prefs.inviteCode = it.inviteCode
                     prefs.groupName = it.name
-                    it.bedMs?.let { b -> prefs.nightBedMs = b }
-                    it.wakeMs?.let { w -> prefs.nightWakeMs = w }
                 }
                 val syncStateBeforeRequest = prefs.gameState
                 val members = api.members()
                 info = members
+                prefs.nightBedMs = members.bedMs ?: 0
+                prefs.nightWakeMs = members.wakeMs ?: 0
                 val syncStateAfterRequest = prefs.gameState
                 if (syncStateBeforeRequest == syncStateAfterRequest) {
                     members.members.firstOrNull { it.isMe }?.let { myGameState = it.game.state }
@@ -127,10 +128,11 @@ fun HomeScreen(
                 loadError = if (e.code == 401) "Тебя нет в группе: организатор удалил тебя или ты вошёл с другого телефона"
                 else e.message
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 loadError = e.message ?: "Нет связи с сервером"
             }
             now = System.currentTimeMillis()
-            delay(30_000)
+            delay(5_000)
         }
     }
     // Часы для обратного отсчёта — каждую секунду.
@@ -167,6 +169,9 @@ fun HomeScreen(
     val round = group?.round
     val groupName = group?.name ?: prefs.groupName ?: "Баюшки"
     val night = info?.inNight ?: prefs.isNight()
+    val currentStrike = info?.bedMs?.let { bed ->
+        info?.members?.firstOrNull { it.isMe }?.strikeDetails?.firstOrNull { it.at >= bed }
+    }
 
     if (night && myGameState != "out") {
         val wake = prefs.nightWakeMs.takeIf { it > clock }
@@ -177,6 +182,7 @@ fun HomeScreen(
             wakeTime = wake?.let { Texts.time(it, zone) },
             endsIn = wake?.let { hms(it - clock, withSeconds = false) },
             onSettings = onSettings.takeIf { group?.isOwner ?: prefs.isOwner },
+            strikeNotice = currentStrike?.let { NightMessages.strikeNotice(it.at) },
         )
         return
     }
@@ -228,6 +234,22 @@ fun HomeScreen(
         round?.takeIf { it.finished }?.let { r -> item { FinishedCard(r, group?.isOwner == true) } }
 
         val list = info
+        val caught = list?.members.orEmpty().filter { it.strikes > 0 }.sortedByDescending { it.strikes }
+        if (caught.isNotEmpty()) {
+            item {
+                SectionCard {
+                    Text("Доска позора", style = TextStyle(fontFamily = AppFonts.display, fontSize = 18.sp))
+                    caught.forEach { member ->
+                        Text(member.name, color = Palette.Amber, fontWeight = FontWeight.Bold)
+                        val reasons = member.strikeDetails.mapNotNull { it.reason }.distinct()
+                        Text(
+                            reasons.joinToString("\n").ifBlank { "Причина поимки не записана" },
+                            color = Palette.Muted,
+                        )
+                    }
+                }
+            }
+        }
         when {
             list == null && loadError == null -> item { LinearProgressIndicator(Modifier.fillMaxWidth(), color = Palette.Amber) }
             list != null -> {
@@ -398,26 +420,24 @@ private fun MemberCard(m: MemberRow, no: Int, now: Long, zone: ZoneId, onClick: 
             ) {
                 Text("№ %02d".format(no), style = monoLabel(11, Palette.InkMuted, 0.0))
                 if (m.isOwner) WhistleIcon(modifier = Modifier.padding(start = 6.dp))
+                if (m.isMe) Text("это ты", style = hand.copy(fontSize = 20.sp), modifier = Modifier.padding(start = 8.dp))
                 Spacer(Modifier.weight(1f))
                 Text("$theirTime · ${Texts.utcLabel(offset)}", style = monoLabel(11, Palette.InkMuted, 0.0),
                     modifier = Modifier.clickable { showTz = true }.padding(vertical = 4.dp))
             }
             Box(Modifier.fillMaxWidth().height(1.dp).background(Palette.PaperLine))
-            Column(Modifier.padding(top = 8.dp, end = 76.dp)) {
-                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        m.name.uppercase(),
-                        style = TextStyle(fontFamily = AppFonts.display, fontSize = 26.sp, lineHeight = 28.sp,
-                            color = if (out) Color(0xFF4A453A) else Palette.Ink,
-                            textDecoration = if (out) TextDecoration.LineThrough else null),
-                    )
-                    if (m.isMe) Text("это ты", style = hand.copy(fontSize = 20.sp))
-                }
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                Text(
+                    m.name.uppercase(),
+                    style = TextStyle(fontFamily = AppFonts.display, fontSize = 26.sp, lineHeight = 28.sp,
+                        color = if (out) Color(0xFF4A453A) else Palette.Ink,
+                        textDecoration = if (out) TextDecoration.LineThrough else null),
+                )
                 when {
                     out -> {
                         Text("вылетел ${m.game.at?.let { Texts.dateTime(it, now, theirZone) } ?: ""}: ${m.game.reason ?: ""}",
                             fontSize = 14.sp, color = Color(0xFF2E2A22), modifier = Modifier.padding(top = 6.dp))
-                        Text("бывает. в следующий раз выспишься", style = hand.copy(fontSize = 20.sp))
+                        Text(NightMessages.out(m.id, m.game.at), style = hand.copy(fontSize = 20.sp))
                     }
                     curfew -> {
                         val day = Instant.ofEpochMilli(now).atOffset(theirZone).minusHours(12).toLocalDate().toEpochDay()

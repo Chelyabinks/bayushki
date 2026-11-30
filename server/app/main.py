@@ -128,6 +128,10 @@ class CreateIn(BaseModel):
     settings: dict = Field(default_factory=dict)
 
 
+class RenameIn(BaseModel):
+    name: str = Field(min_length=1, max_length=32)
+
+
 class SettingsIn(BaseModel):
     group_name: str | None = Field(default=None, min_length=1, max_length=40)
     tz_offset_min: int | None = Field(default=None, ge=-720, le=840)
@@ -183,6 +187,16 @@ def me(member=Depends(current_member), db: Database = Depends(get_db)):
     g = db.group(member["group_id"])
     return {"member_id": member["id"], "name": member["name"], "group_name": g["name"],
             "is_owner": g["owner_id"] == member["id"]}
+
+
+@app.put("/api/v1/me")
+def rename_me(body: RenameIn, member=Depends(current_member), db: Database = Depends(get_db)):
+    name = _clean_name(body.name)
+    try:
+        db.rename_member(member["id"], member["group_id"], name)
+    except NameTaken:
+        raise HTTPException(409, "Этот ник уже занят в группе")
+    return {"name": name}
 
 
 @app.post("/api/v1/leave")
@@ -400,7 +414,9 @@ async def upload(request: Request, member=Depends(current_member), db: Database 
         db.store_upload(member["id"], received_at=received, screens=intervals("screens"), used=intervals("used"),
                         sessions=sessions, apps=apps, state=state)
         if perm:
-            game.evaluate_member(db, member["id"], received)
+            observed = p.get("observed_from")
+            game.evaluate_member(db, member["id"], received,
+                                 observed_from=fix(observed) if type(observed) is int else None)
         else:
             game.tracking_off(db, member["id"], received)
     else:
@@ -427,6 +443,9 @@ async def upload(request: Request, member=Depends(current_member), db: Database 
         # tracking=false — данные больше не нужны, телефон перестаёт следить.
         "game": _game_state(me, g),
         "round": g["round_no"],
+        "strikes": db.visible_strikes(gid, g["round_no"], me["id"], received).get(me["id"], 0),
+        "clean_night": game.clean_group_night(db, g, me, received) if "observed_from" in p or not _tracked(me, g) else None,
+        "personal_clean_night": db.personal_clean_wake(me["id"], g["round_no"], received),
         "tracking": _tracked(me, g),
     }
 
@@ -438,22 +457,18 @@ def _tracked(m, g) -> bool:
     return m["eliminated_at"] is None and g["finished_at"] is None
 
 
-def _status_for(viewer, m, g, now: int, phase: str) -> dict:
-    """Что друзья видят о человеке прямо сейчас:
-      - у него отбой — только «отбой» (что он делает ночью, станет видно после подъёма);
-      - за 40 минут до отбоя — всё, включая приложение;
-      - днём — только «в телефоне или нет»;
-      - выбывших (и всех после конца раунда) не отслеживаем вовсе."""
+def _status_for(viewer, m, g, now: int, phase: str, *, fog: bool, game_state: dict) -> dict:
+    """Днём скрываем название приложения. При отбое зрителя чужая текущая ночь закрыта."""
+    if fog and m["id"] != viewer["id"] and phase == "curfew" and game_state["state"] != "out":
+        return {"state": "curfew", "reason": None, "app_name": None, "since_ms": None,
+                "last_upload_ms": None}
     if not _tracked(m, g):
         return {"state": "untracked", "reason": None, "app_name": None, "since_ms": None,
                 "last_upload_ms": m["last_upload_at"]}
     st = compute_status(m, now).to_dict()
     if m["id"] == viewer["id"]:
         return st
-    if phase == "curfew":
-        return {"state": "curfew", "reason": None, "app_name": None, "since_ms": None,
-                "last_upload_ms": m["last_upload_at"]}
-    if phase != "pre":
+    if phase == "day":
         st["app_name"] = None
     return st
 
@@ -470,32 +485,51 @@ def _game_state(m, g) -> dict:
     return {"state": "in", "at": None, "reason": None}
 
 
+def _visible_game_state(db, g, viewer, target, now: int, *, fog: bool) -> dict:
+    state = _game_state(target, g)
+    if fog and target["id"] != viewer["id"] and state["state"] == "out":
+        night = game.current_night(db, g, now, game.tz(target, g))
+        if night is not None and state["at"] >= night[1].bed_ms:
+            return {"state": "in", "at": None, "reason": None}
+    return state
+
+
 @app.get("/api/v1/members")
 def members(member=Depends(current_member), db: Database = Depends(get_db)):
     now = now_ms()
     gid = member["group_id"]
     game.check_round(db, gid, now)
     g = db.group(gid)
+    fog = game.night_phase(db, g, member, now) == "curfew"
+    strikes = db.strike_details(gid, g["round_no"], member["id"], now, live=not fog)
     out = []
     for m in sorted(db.group_members(gid), key=lambda r: r["name"].casefold()):
         phase = game.night_phase(db, g, m, now)
+        episodes = strikes.get(m["id"], [])
+        state = _visible_game_state(db, g, member, m, now, fog=fog)
         out.append({
             "id": m["id"],
             "name": m["name"],
             "is_me": m["id"] == member["id"],
             "is_owner": m["id"] == g["owner_id"],
+            "strikes": len(episodes),
+            "strike_details": episodes,
             "tz": _tz_info(m, g),
             "phase": phase,
-            "status": _status_for(member, m, g, now, phase),
-            "game": _game_state(m, g),
+            "status": _status_for(member, m, g, now, phase, fog=fog, game_state=state),
+            "game": state,
         })
     # В игре — сверху, вылетевшие — ниже, по времени вылета.
     order = {"winner": 0, "in": 1, "out": 2}
     out.sort(key=lambda x: (order[x["game"]["state"]], -(x["game"]["at"] or 0) if x["game"]["state"] == "out" else 0))
     me = db.member(member["id"])
+    night = game.describe_night(db, gid, now, member=me)
+    if me["eliminated_at"] is not None:
+        # Старые клиенты используют этот флаг, чтобы выбрать экран вместо списка группы.
+        night["in_night"] = False
     return {"server_time": now, "members": out, "round": g["round_no"],
             "round_info": game.round_info(db, g, now, viewer=me),
-            "night": game.describe_night(db, gid, now, member=me)}
+            "night": night}
 
 
 @app.get("/api/v1/members/{member_id}/timeline")
@@ -511,10 +545,10 @@ def timeline(member_id: int, start: int, end: int, member=Depends(current_member
     def clip(s: int, e: int) -> list[int]:
         return [max(s, start), min(e, end)]
 
-    # Пока у друга идёт отбой, его ночь скрыта целиком — даже то, включал ли он экран.
-    # Откроется после подъёма (или отмены отбоя).
+    # Когда у зрителя отбой, чужую идущую ночь скрываем целиком.
     cut = None
-    if target["id"] != member["id"] and _tracked(target, g):
+    fog = game.night_phase(db, g, member, now) == "curfew"
+    if target["id"] != member["id"] and fog:
         cur = game.current_night(db, g, now, game.tz(target, g))
         if cur is not None:
             cut = cur[1].bed_ms
@@ -535,7 +569,7 @@ def timeline(member_id: int, start: int, end: int, member=Depends(current_member
     sessions = []
     totals: dict[str, int] = defaultdict(int)
     # Чужие приложения видно только ночью (и за 40 минут до отбоя); свои — всегда.
-    windows = None if target["id"] == member["id"] else game.reveal_windows(db, g, target, start, end, now)
+    windows = None if target["id"] == member["id"] else game.reveal_windows(db, g, target, start, end, now, live=not fog)
     for r in db.sessions_between(member_id, start, end):
         s, e = clip(r["start_ms"], r["end_ms"])
         pieces = [(s, e)] if windows is None else [(max(s, a), min(e, b)) for a, b in windows if min(e, b) > max(s, a)]
@@ -547,11 +581,13 @@ def timeline(member_id: int, start: int, end: int, member=Depends(current_member
     offset = game.tz(target, g)
     nights = [[n.bed_ms, n.wake_ms] for s, n in rules.nights_between(start, end, versions, offset)
               if rules.night_active(n, s, offset)]
+    phase = game.night_phase(db, g, target, now)
+    state = _visible_game_state(db, g, member, target, now, fog=fog)
     return {
         "member": {"id": target["id"], "name": target["name"],
-                   "status": _status_for(member, target, g, now, game.night_phase(db, g, target, now)),
-                   "tz": _tz_info(target, g), "phase": game.night_phase(db, g, target, now),
-                   "game": _game_state(target, g)},
+                   "status": _status_for(member, target, g, now, phase, fog=fog, game_state=state),
+                   "tz": _tz_info(target, g), "phase": phase,
+                   "game": state},
         "server_time": now,
         "screens": screens,
         "used": used,

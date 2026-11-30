@@ -31,8 +31,9 @@ def hhmm(ms: int, offset_min: int) -> str:
     return datetime.fromtimestamp((ms + offset_min * 60_000) / 1000, tz=timezone.utc).strftime("%H:%M")
 
 
-def evaluate_member(db: Database, member_id: int, now: int | None = None) -> rules.Verdict | None:
-    """Проверяет все ночи, которые ещё могут повлиять на участника. Если нарушение есть — вылет."""
+def evaluate_member(db: Database, member_id: int, now: int | None = None, *,
+                    observed_from: int | None = None) -> rules.Verdict | None:
+    """Засчитывает поимки и исключает после исчерпания лимита."""
     now = now or now_ms()
     m = db.member(member_id)
     if m is None or m["eliminated_at"] is not None:
@@ -61,14 +62,66 @@ def evaluate_member(db: Database, member_id: int, now: int | None = None) -> rul
         sessions = [(r["pkg"], r["start_ms"], r["end_ms"]) for r in db.sessions_between(member_id, lo, hi)]
         used = db.intervals_between("used_intervals", member_id, lo, hi)
         ar = app_rules(db, s, [p for p, _, _ in sessions])
-        v = rules.evaluate_night(night, s, ar, used, sessions, window_start=start, window_end=hi)
-        if v is not None:
+        incidents = rules.night_incidents(night, s, ar, used, sessions, window_start=start, window_end=hi)
+        if (not incidents and observed_from is not None and cancel_at is None
+                and observed_from <= lo and night.wake_ms <= now < night.wake_ms + 48 * 3_600_000):
+            db.confirm_clean_night(member_id, g["round_no"], night.wake_date.isoformat(), night.bed_ms, night.wake_ms)
+        for a, b, v in incidents:
             name = None
             if v.pkg:
                 cat = db.app_catalog([v.pkg]).get(v.pkg)
                 name = cat["name"] if cat else v.pkg
+            if db.forgive_strike(member_id, g["round_no"], night.wake_date.isoformat(),
+                                 night.wake_ms, a, b, s.get("allowed_strikes", 0), rules.verdict_text(v, name)):
+                continue
             _eliminate(db, g, m, v, name)
             return v
+    return None
+
+
+def clean_group_night(db: Database, g, viewer, now: int) -> int | None:
+    """Дата ночи общая, границы отбоя и подъёма проверяются в поясе каждого участника."""
+    if viewer["eliminated_at"] is not None:
+        return None
+    gid, round_no = g["id"], g["round_no"]
+    versions = db.settings_versions(gid)
+    cancels = db.night_cancels(gid)
+    begin, end = now - 48 * 3_600_000, now + 24 * 3_600_000
+    members = [m for m in db.group_members(gid, include_inactive=True)
+               if m["active"] or m["eliminated_at"] is not None]
+    nights_by_member = {}
+    for member in members:
+        offset = tz(member, g)
+        nights_by_member[member["id"]] = {
+            n.wake_date: n for s, n in rules.nights_between(begin, end, versions, offset)
+            if rules.night_active(n, s, offset)
+        }
+    personal = nights_by_member.get(viewer["id"], {})
+    for day, own in sorted(personal.items(), reverse=True):
+        if not begin < own.wake_ms <= now or day in cancels:
+            continue
+        date_key = day.isoformat()
+        if db.night_has_strikes(gid, round_no, date_key):
+            continue
+        checks = db.clean_night_checks(gid, round_no, date_key)
+        if checks.get(viewer["id"]) != (own.bed_ms, own.wake_ms):
+            continue
+
+        def confirmed(member) -> bool:
+            night = nights_by_member[member["id"]].get(day)
+            if night is None:
+                return True
+            start = max(night.bed_ms, member["playing_since"])
+            out = member["eliminated_at"]
+            if start >= night.wake_ms or (out is not None and out < start):
+                return True
+            if not member["active"]:
+                return out is None or out > night.wake_ms
+            return (night.wake_ms <= now and (out is None or out > night.wake_ms)
+                    and checks.get(member["id"]) == (night.bed_ms, night.wake_ms))
+
+        if all(confirmed(member) for member in members):
+            return own.wake_ms
     return None
 
 
@@ -293,11 +346,12 @@ def _local_ms(d, hour: int, offset_min: int) -> int:
 
 # ---------------- что видно друзьям ----------------
 
-def reveal_windows(db: Database, g, m, start: int, end: int, now: int | None = None) -> list[tuple[int, int]]:
+def reveal_windows(db: Database, g, m, start: int, end: int, now: int | None = None,
+                   *, live: bool = False) -> list[tuple[int, int]]:
     """Когда друзьям видно приложения участника: за 40 минут до отбоя — сразу,
     а сама ночь — только после её конца (подъёма или отмены)."""
     return rules.reveal_windows(start, end, db.settings_versions(g["id"]), tz(m, g),
-                                db.night_cancels(g["id"]), now=now or now_ms())
+                                db.night_cancels(g["id"]), now=None if live else (now or now_ms()))
 
 
 def current_settings(db: Database, group_id: int) -> dict:

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +37,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,7 +48,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sleepclub.app.Api
 import com.sleepclub.app.Health
-import com.sleepclub.app.JoinResult
 import com.sleepclub.app.Oem
 import com.sleepclub.app.Prefs
 import kotlinx.coroutines.launch
@@ -67,22 +68,35 @@ fun OnboardingScreen(resumeTick: Int, onDone: () -> Unit) {
             }
         )
     }
-    Column(
-        Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Text("Шаг ${step + 1} из $STEPS", color = Palette.Muted)
-        LinearProgressIndicator(progress = { (step + 1f) / STEPS }, modifier = Modifier.fillMaxWidth())
-        val next: () -> Unit = { if (step < STEPS - 1) step++ else onDone() }
-        // resumeTick читаем, чтобы шаги перепроверялись после возврата из настроек
-        key(resumeTick) {
+    val stepState = rememberSaveableStateHolder()
+    var registering by remember { mutableStateOf(false) }
+    val back: () -> Unit = { if (step > 0 && !registering) step-- }
+    BackHandler(enabled = step > 0, onBack = back)
+    key(step) {
+        Column(
+            Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (step > 0) {
+                TextButton(onClick = back, enabled = !registering) { Text("‹ Назад") }
+            }
+            Text("Шаг ${step + 1} из $STEPS", color = Palette.Muted)
+            LinearProgressIndicator(progress = { (step + 1f) / STEPS }, modifier = Modifier.fillMaxWidth())
+            val next: () -> Unit = { if (step < STEPS - 1) step++ else onDone() }
             when (step) {
                 0 -> ConsentStep { prefs.consentGiven = true; next() }
-                1 -> RegisterStep(prefs, next)
-                2 -> UsageStep(ctx, next)
-                3 -> NotificationsStep(ctx, next)
-                4 -> BatteryStep(ctx, next)
-                else -> OemStep(ctx, prefs, next)
+                1 -> stepState.SaveableStateProvider("registration") {
+                    RegisterStep(prefs, registering, { registering = it }, next)
+                }
+                // Проверяем разрешения заново после возврата из настроек Android.
+                else -> key(resumeTick) {
+                    when (step) {
+                        2 -> UsageStep(ctx, next)
+                        3 -> NotificationsStep(ctx, next)
+                        4 -> BatteryStep(ctx, next)
+                        else -> OemStep(ctx, prefs, next)
+                    }
+                }
             }
         }
     }
@@ -107,15 +121,14 @@ private fun ConsentStep(onAgree: () -> Unit) {
         Text("• организатор группы задаёт отбой и подъём;")
         Text("• после отбоя нельзя долго сидеть в телефоне и нельзя открывать запрещённые приложения " +
             "(мессенджеры, соцсети, видео, игры);")
-        Text("• нарушил — вылетел из игры. Испытание длится несколько ночей (по умолчанию 7), побеждают все, кто продержался до конца;")
-        Text("• открывать «Баюшки» не нужно: всё считается само, пока приложение установлено.")
+        Text("• нарушил — вылетел из игры (количество допустимых поимок задается организатором). Испытание длится несколько ночей, побеждают все, кто продержался до конца;")
     }
     SectionCard {
         Text("Что увидят твои друзья из группы:", fontWeight = FontWeight.Bold)
         Text("• когда у тебя был включён экран телефона (по минутам);")
         Text("• какие приложения ты открывал и сколько в них сидел: «02:14–02:31 · TikTok · 17 мин» — " +
             "за 40 минут до отбоя сразу, а что было ночью — после подъёма. Днём видно лишь «в телефоне или нет»;")
-        Text("• твоё местное время и часовой пояс (отбой у каждого наступает по его времени);")
+        Text("• твоё местное время и часовой пояс (отбой у каждого наступает по его времени!);")
         Text("• что ты делаешь прямо сейчас: «сейчас в телефоне, 12 мин» или «телефон отложен в 00:42»;")
         Text("• когда ты вылетел (или раунд закончился), за тобой больше не следят до нового раунда.")
     }
@@ -129,7 +142,7 @@ private fun ConsentStep(onAgree: () -> Unit) {
 }
 
 @Composable
-private fun RegisterStep(prefs: Prefs, next: () -> Unit) {
+private fun RegisterStep(prefs: Prefs, busy: Boolean, onBusyChange: (Boolean) -> Unit, next: () -> Unit) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     var creating by rememberSaveable { mutableStateOf(false) }
@@ -138,22 +151,27 @@ private fun RegisterStep(prefs: Prefs, next: () -> Unit) {
     var name by rememberSaveable { mutableStateOf(prefs.myName ?: "") }
     var server by rememberSaveable { mutableStateOf(prefs.serverUrl) }
     var showServer by rememberSaveable { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var created by remember { mutableStateOf<JoinResult?>(null) }
+    var registered by remember { mutableStateOf(prefs.isRegistered) }
 
-    created?.let { r ->
-        Header("🎉", "Группа «${r.groupName}» создана")
-        Text("Ты организатор. Отправь друзьям этот код — по нему они войдут в группу:")
-        SectionCard(modifier = Modifier.clickable { copyCode(ctx, r.inviteCode) }) {
-            Text(r.inviteCode, fontSize = 32.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp)
-            Text("Нажми, чтобы скопировать", color = Palette.Muted, fontSize = 13.sp)
+    if (registered) {
+        val registeredGroup = prefs.groupName.orEmpty()
+        if (prefs.setupPending) {
+            Header("🎉", "Группа «$registeredGroup» создана")
+            prefs.inviteCode?.let { code ->
+                Text("Ты организатор. Отправь друзьям этот код — по нему они войдут в группу:")
+                SectionCard(modifier = Modifier.clickable { copyCode(ctx, code) }) {
+                    Text(code, fontSize = 32.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp)
+                    Text("Нажми, чтобы скопировать", color = Palette.Muted, fontSize = 13.sp)
+                }
+                OutlinedButton(onClick = { shareInvite(ctx, registeredGroup, code) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Поделиться кодом")
+                }
+            }
+            Text("После настройки телефона откроются настройки группы.", color = Palette.Muted)
+        } else {
+            Header("🎟️", "Ты в группе «$registeredGroup»")
         }
-        OutlinedButton(onClick = { shareInvite(ctx, r.groupName, r.inviteCode) }, modifier = Modifier.fillMaxWidth()) {
-            Text("Поделиться кодом")
-        }
-        Text("Отбой по умолчанию 00:30, подъём 06:00. Поменять время и правила можно потом: " +
-            "главный экран → «Настройки группы».", color = Palette.Muted)
         Button(onClick = next, modifier = Modifier.fillMaxWidth()) { Text("Дальше") }
         return
     }
@@ -202,21 +220,23 @@ private fun RegisterStep(prefs: Prefs, next: () -> Unit) {
         enabled = !busy && ready,
         modifier = Modifier.fillMaxWidth(),
         onClick = {
-            busy = true
+            val create = creating
+            onBusyChange(true)
             error = null
             scope.launch {
                 try {
                     val api = Api(server, null)
-                    val r = if (creating) api.createGroup(groupName.trim(), name.trim(), tzOffsetMinutes())
+                    val r = if (create) api.createGroup(groupName.trim(), name.trim(), tzOffsetMinutes())
                     else api.join(invite, name.trim())
                     prefs.serverUrl = server
                     prefs.saveRegistration(r)
-                    prefs.setupPending = creating
-                    if (creating) created = r else next()
+                    prefs.setupPending = create
+                    registered = true
+                    if (!create) next()
                 } catch (e: Exception) {
                     error = e.message ?: "Не удалось связаться с сервером"
                 } finally {
-                    busy = false
+                    onBusyChange(false)
                 }
             }
         },
