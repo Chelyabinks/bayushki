@@ -239,11 +239,13 @@ def update_group(body: SettingsIn, member=Depends(owner_member), db: Database = 
     if body.tz_offset_min is not None:
         fields["tz_offset_min"] = body.tz_offset_min
     if body.settings:
+        current = game.current_settings(db, gid)
         try:
-            new = rules.validate_settings(game.current_settings(db, gid), body.settings)
+            new = rules.validate_settings(current, body.settings)
         except rules.SettingsError as e:
             raise HTTPException(422, str(e))
-        db.add_settings(gid, now_ms(), new)  # новые правила действуют сразу
+        if new != rules.validate_settings({}, current):
+            db.add_settings(gid, now_ms(), new)  # новые правила действуют сразу
     db.update_group(gid, **fields)
     return _group_info(db, member)
 

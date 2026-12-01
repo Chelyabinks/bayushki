@@ -100,6 +100,24 @@ def night_upload(client, token, pkg, name, cat, start, end):
     })
 
 
+@pytest.mark.parametrize("pkg", ["org.telegram.messenger", "com.google.android.youtube"])
+def test_saving_same_rules_does_not_discard_night_activity(env, monkeypatch, pkg):
+    db, client = env
+    member = create(client)
+    member_id = member["member_id"]
+    gid = db.member(member_id)["group_id"]
+    night = last_night(db, gid)
+    db.update_group(gid, round_started_at=night.bed_ms - MIN)
+    backdate(db, member_id, ms=night.bed_ms - MIN)
+    start = night.bed_ms + MIN
+    monkeypatch.setattr(main, "now_ms", lambda: start + 20 * SEC)
+    saved = client.put("/api/v1/group", headers=auth(member["token"]),
+                       json={"settings": {"forbidden_s": 10}})
+    assert saved.status_code == 200
+    response = night_upload(client, member["token"], pkg, pkg, -1, start, start + 10 * SEC)
+    assert response.json()["game"]["state"] == "out"
+
+
 def test_strike_allowance_counts_distinct_sessions_across_round_and_resets(env):
     db, client = env
     org = create(client)

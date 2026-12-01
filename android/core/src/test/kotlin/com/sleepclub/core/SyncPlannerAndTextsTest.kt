@@ -19,6 +19,13 @@ class SyncPlannerAndTextsTest {
     fun longOfflineCappedAtWeek() = assertEquals(now - 7 * 24 * h, SyncPlanner.windowStart(now - 30 * 24 * h, now))
 
     @Test
+    fun daytimeUploadDoesNotSleepPastBedtime() {
+        assertEquals(20_000L, SyncPlanner.nextInteractiveDelay(now, now + 20_000L, now + h))
+        assertEquals(15_000L, SyncPlanner.nextInteractiveDelay(now, now - 20_000L, now + h))
+        assertEquals(300_000L, SyncPlanner.nextInteractiveDelay(now, now - h, now))
+    }
+
+    @Test
     fun onlyNewDropsOldIntervals() {
         val snap = UsageSnapshot(
             screens = listOf(Interval(now - 5 * h, now - 4 * h), Interval(now - 2 * h, now)),

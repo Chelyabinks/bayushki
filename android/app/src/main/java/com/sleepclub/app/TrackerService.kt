@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.sleepclub.core.SyncPlanner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,8 +24,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Тихий сервис. Сам по себе ничего не делает: только слушает «экран включён/выключен».
- *  - экран включён  → через минуту первая отправка, дальше раз в 5 минут
- *    (после отбоя — раз в минуту, чтобы нарушение было видно сразу; экран всё равно горит)
+ *  - экран включён → днём отправляем раз в 5 минут, во время отбоя — раз в 15 секунд.
+ *    Дневной таймер прерывается в момент отбоя.
  *    (процессор и так не спит, пока горит экран — никаких wakelock'ов не нужно);
  *  - экран выключен → таймер остановлен, одна отправка через WorkManager, дальше тишина.
  */
@@ -77,10 +78,20 @@ class TrackerService : Service() {
     private fun startTicking() {
         ticker?.cancel()
         ticker = scope.launch {
-            delay(FIRST_DELAY_MS) // быстрый взгляд на часы не стоит отдельной отправки
+            val prefs = Prefs(applicationContext)
+            fun nextDelay(now: Long) = SyncPlanner.nextInteractiveDelay(now, prefs.nightBedMs, prefs.nightWakeMs)
+            delay(minOf(FIRST_DELAY_MS, nextDelay(System.currentTimeMillis())))
             while (isActive) {
                 SyncManager.sync(applicationContext, "tick")
-                delay(if (Prefs(applicationContext).isNight()) NIGHT_INTERVAL_MS else INTERVAL_MS)
+                val sentAt = System.currentTimeMillis()
+                // Пока экран включён, перепроверяем расписание. Его может обновить другая синхронизация.
+                while (isActive) {
+                    val now = System.currentTimeMillis()
+                    val remaining = if (prefs.isNight(now) && !prefs.isNight(sentAt)) 0L
+                        else minOf(nextDelay(sentAt) - (now - sentAt), nextDelay(now))
+                    if (remaining <= 0) break
+                    delay(minOf(remaining, SCHEDULE_CHECK_MS))
+                }
             }
         }
     }
@@ -93,8 +104,7 @@ class TrackerService : Service() {
     companion object {
         private const val TAG = "SleepService"
         private const val FIRST_DELAY_MS = 30_000L
-        private const val INTERVAL_MS = 5 * 60_000L
-        private const val NIGHT_INTERVAL_MS = 30_000L
+        private const val SCHEDULE_CHECK_MS = 15_000L
         fun stop(ctx: Context) {
             ctx.stopService(Intent(ctx, TrackerService::class.java))
         }

@@ -16,6 +16,12 @@ object SyncPlanner {
     const val MAX_BACK_MS = 7 * 24 * HOUR
     private const val SLACK_MS = 60_000L
 
+    fun nextInteractiveDelay(now: Long, bed: Long, wake: Long): Long = when {
+        now in bed until wake -> 15_000L
+        bed > now && wake > bed -> minOf(5 * 60_000L, bed - now)
+        else -> 5 * 60_000L
+    }
+
     fun windowStart(lastSyncedUntil: Long?, now: Long): Long {
         val from = if (lastSyncedUntil == null) now - FIRST_SYNC_BACK_MS else lastSyncedUntil - OVERLAP_MS
         return maxOf(from, now - MAX_BACK_MS)
